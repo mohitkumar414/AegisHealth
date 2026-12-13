@@ -2,14 +2,27 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import List, Optional, Dict, Any
+from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 import os
 import json
-import numpy as np
+import re
+from dotenv import load_dotenv
+
+def _load_local_env():
+    """Load root .env only for local development, resolved relative to main.py."""
+    if os.environ.get("RENDER"):
+        return
+    root_env_path = Path(__file__).resolve().parent.parent / ".env"
+    if root_env_path.is_file():
+        load_dotenv(dotenv_path=root_env_path, override=False)
+
+_load_local_env()
 
 # Initialize FastAPI App
 app = FastAPI(
     title="AegisHealthAI AI Prediction Service",
-    description="FastAPI AI microservice leveraging sentence-transformers, NumPy vector search, and Gemini API."
+    description="FastAPI AI microservice leveraging keyword-based clinical retrieval and Gemini API."
 )
 
 # Add CORS Middleware
@@ -21,20 +34,20 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Global clients/models
-model = None
-# We store the embedded knowledge base in memory
-DISEASE_EMBEDDINGS = {}
-
 # Gemini configure
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 gemini_client = None
-gemini_client_name = "gemini-2.0-flash"
 if GEMINI_API_KEY:
-    import google.genai as genai
-    gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+    try:
+        import google.genai as genai
+        gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+        print("Gemini client initialized.")
+    except Exception as e:
+        print(f"Warning: Failed to initialize Gemini client ({type(e).__name__}).")
+else:
+    print("Warning: GEMINI_API_KEY is not configured.")
 
-# OpenAI configure
+# OpenAI configure (optional fallback)
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
 openai_client = None
 if OPENAI_API_KEY:
@@ -43,35 +56,29 @@ if OPENAI_API_KEY:
         openai_client = openai.OpenAI(api_key=OPENAI_API_KEY)
         print("OpenAI client initialized.")
     except Exception as e:
-        print(f"Warning: Failed to initialize OpenAI client: {e}")
+        print(f"Warning: Failed to initialize OpenAI client ({type(e).__name__}).")
 
 def _call_gemini(prompt_text, **gen_kwargs):
-    import time as _t
     config = gen_kwargs.pop("config", None) or gen_kwargs.pop("generation_config", None)
-    
+
     # 1. Try Gemini models first
     fallback_models = ["gemini-2.0-flash", "gemini-1.5-flash", "gemini-2.0-flash-lite-preview-02-05", "gemini-1.5-pro"]
-    
+
     last_exception = None
     if gemini_client:
         for model_name in fallback_models:
-            for attempt in range(2):
-                try:
-                    print(f"Attempting Gemini generation with model: {model_name}...")
-                    return gemini_client.models.generate_content(
-                        model=model_name,
-                        contents=prompt_text,
-                        config=config
-                    )
-                except Exception as e:
-                    last_exception = e
-                    err_str = str(e)
-                    if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
-                        print(f"Model {model_name} rate limited/exhausted: {err_str}. Trying next option...")
-                        _t.sleep(1)
-                        continue
-                    raise e
-                    
+            try:
+                print(f"Attempting Gemini generation with model: {model_name}...")
+                return gemini_client.models.generate_content(
+                    model=model_name,
+                    contents=prompt_text,
+                    config=config
+                )
+            except Exception as e:
+                last_exception = e
+                print(f"Gemini model {model_name} failed ({type(e).__name__}). Trying next option...")
+                continue
+
     # 2. Fall back to OpenAI GPT if Gemini failed/unconfigured
     if openai_client:
         print("Falling back to OpenAI GPT models...")
@@ -86,27 +93,29 @@ def _call_gemini(prompt_text, **gen_kwargs):
                 # Check if JSON response is requested
                 if config and isinstance(config, dict) and config.get("response_mime_type") == "application/json":
                     kwargs["response_format"] = {"type": "json_object"}
-                
+
                 chat_completion = openai_client.chat.completions.create(**kwargs)
-                
+
                 # Wrap in mock object to match Gemini's return structure
                 class MockGeminiResponse:
                     def __init__(self, text):
                         self.text = text
-                
-                return MockGeminiResponse(chat_completion.choices[0].message.content)
+
+                content = chat_completion.choices[0].message.content if chat_completion.choices else ""
+                return MockGeminiResponse(content or "")
             except Exception as e:
-                print(f"OpenAI model {gpt_model} failed: {e}")
+                print(f"OpenAI model {gpt_model} failed ({type(e).__name__}).")
                 last_exception = e
                 continue
-                
+
     # If both Gemini and OpenAI failed (or weren't configured)
     if last_exception:
         raise last_exception
-    else:
-        raise Exception("No AI model client is configured. Please set GEMINI_API_KEY or OPENAI_API_KEY.")
+    raise RuntimeError("No AI model client is configured. Set GEMINI_API_KEY or OPENAI_API_KEY.")
 
 def clean_and_parse_json(text: str) -> dict:
+    if not text or not text.strip():
+        raise ValueError("Empty response from AI model.")
     cleaned = text.strip()
     if cleaned.startswith("```"):
         # Remove starting ```json or ```
@@ -114,7 +123,14 @@ def clean_and_parse_json(text: str) -> dict:
         # Remove ending ```
         if cleaned.endswith("```"):
             cleaned = cleaned[:-3].strip()
-    return json.loads(cleaned)
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        start_idx = cleaned.find("{")
+        end_idx = cleaned.rfind("}")
+        if start_idx != -1 and end_idx > start_idx:
+            return json.loads(cleaned[start_idx:end_idx + 1])
+        raise
 
 # Clinical specialist categories
 SPECIALIST_MAPPING = {
@@ -376,39 +392,36 @@ DISEASES_KB = {
     }
 }
 
-DATABASE_URL = os.environ.get("DATABASE_URL")
+def _sanitize_db_url_for_psycopg2(db_url: str) -> str:
+    """Strip Prisma-only query parameters (e.g. ?schema=public) unsupported by libpq/psycopg2."""
+    parsed = urlparse(db_url)
+    if not parsed.query:
+        return db_url
+    filtered_params = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True) if k.lower() != "schema"]
+    return urlunparse(parsed._replace(query=urlencode(filtered_params)))
 
 def get_db_connection():
-    if not DATABASE_URL:
+    db_url = os.environ.get("DATABASE_URL")
+    if not db_url:
+        print("Warning: DATABASE_URL is not configured. Using internal disease knowledge base.")
         return None
     try:
         import psycopg2
-        conn = psycopg2.connect(DATABASE_URL)
+        conn = psycopg2.connect(_sanitize_db_url_for_psycopg2(db_url), connect_timeout=5)
         return conn
     except Exception as e:
-        print(f"Warning: Failed to connect to PostgreSQL: {e}")
+        print(f"Warning: Failed to connect to PostgreSQL ({type(e).__name__}).")
         return None
 
 @app.on_event("startup")
 def startup_event():
-    global model, DISEASE_EMBEDDINGS
-    
-    # 1. Load Sentence Transformer model (non-fatal if it fails)
-    print("Loading Sentence Transformer embedding model...")
-    try:
-        from sentence_transformers import SentenceTransformer
-        model = SentenceTransformer('all-MiniLM-L6-v2')
-        print("Embedding model loaded.")
-    except Exception as e:
-        print(f"Warning: Failed to load SentenceTransformer: {e}. Gemini-only mode.")
-        model = None
-
-    # 2. Synchronize database content
+    # Synchronize database content once on startup
     print("Syncing medical records with PostgreSQL...")
     db_conn = get_db_connection()
     db_diseases = {}
-    
+
     if db_conn:
+        cursor = None
         try:
             cursor = db_conn.cursor()
             # Attempt to retrieve diseases from PostgreSQL
@@ -421,74 +434,79 @@ def startup_event():
                     "precautions": precautions or [],
                     "specialist": specialist or "General Physician"
                 }
-            cursor.close()
-            db_conn.close()
             print(f"Synchronized {len(db_diseases)} diseases from PostgreSQL.")
         except Exception as e:
-            print(f"Error fetching diseases from database: {e}. Falling back to internal dictionary.")
+            print(f"Error fetching diseases from database ({type(e).__name__}). Falling back to internal dictionary.")
             db_diseases = {}
-            
-    # Use database items if fetched, otherwise fallback to local DISEASES_KB
-    knowledge_base = db_diseases if db_diseases else DISEASES_KB
-    
-    # 3. Pre-compute embeddings for semantic similarity vector search
-    print("Computing embeddings for clinical knowledge base...")
-    documents = []
-    names = []
-    
-    for name, info in knowledge_base.items():
-        precaution_str = ", ".join(info["precautions"]) if isinstance(info["precautions"], list) else str(info["precautions"])
-        doc_text = f"Disease: {name}. Description: {info['description']}. Mapped Specialist: {info['specialist']}. Precautions: {precaution_str}"
-        documents.append(doc_text)
-        names.append(name)
-        
-    if model:
-        embeddings = model.encode(documents)
-        
-        for idx, name in enumerate(names):
-            info = knowledge_base[name]
-            DISEASE_EMBEDDINGS[name] = {
-                "embedding": embeddings[idx],
-                "specialist": info["specialist"],
-                "description": info["description"],
-                "precautions": info["precautions"]
-            }
-        print(f"Loaded {len(DISEASE_EMBEDDINGS)} disease embeddings in memory.")
-    else:
-        print("Skipping embeddings (no SentenceTransformer model available).")
+        finally:
+            if cursor:
+                try:
+                    cursor.close()
+                except Exception:
+                    pass
+            try:
+                db_conn.close()
+            except Exception:
+                pass
 
-def get_similar_diseases_numpy(query_str: str, limit: int = 5) -> str:
+    if db_diseases:
+        DISEASES_KB.update(db_diseases)
+
+def retrieve_matching_diseases(query_str: str, limit: int = 5) -> str:
     """
-    Pure-Python NumPy cosine similarity vector search fallback.
-    Avoids C++ compilation of ChromaDB on Windows.
+    Lightweight keyword-based disease retrieval using DISEASES_KB.
     """
-    if not model or not DISEASE_EMBEDDINGS:
+    if not query_str or not query_str.strip() or limit <= 0:
         return ""
-    
-    query_emb = model.encode([query_str])[0]
-    
-    similarities = []
-    for name, data in DISEASE_EMBEDDINGS.items():
-        emb = data["embedding"]
-        # Compute cosine similarity
-        dot_prod = np.dot(query_emb, emb)
-        norm_q = np.linalg.norm(query_emb)
-        norm_e = np.linalg.norm(emb)
-        if norm_q > 0 and norm_e > 0:
-            sim = dot_prod / (norm_q * norm_e)
-        else:
-            sim = 0.0
-        similarities.append((name, sim, data))
-        
-    # Sort by similarity descending
-    similarities.sort(key=lambda x: x[1], reverse=True)
-    
-    # Construct context string
+
+    normalized_query = query_str.lower().replace("_", " ")
+    stop_words = {
+        "a", "an", "the", "and", "or", "of", "in", "on", "with", "to", "for",
+        "is", "are", "was", "were", "be", "has", "have", "had", "i", "my",
+        "me", "feel", "feeling", "having", "symptoms", "symptom", "mild", "severe"
+    }
+    raw_tokens = re.findall(r"[a-z0-9]+", normalized_query)
+    keywords = [t for t in raw_tokens if len(t) >= 2 and t not in stop_words]
+    if not keywords:
+        keywords = [t for t in raw_tokens if len(t) >= 2]
+    if not keywords:
+        return ""
+
+    unique_keywords = list(dict.fromkeys(keywords))
+
+    scored_matches = []
+    for name, info in DISEASES_KB.items():
+        name_lower = name.lower()
+        desc_lower = str(info.get("description", "")).lower()
+        spec_lower = str(info.get("specialist", "")).lower()
+        precautions = info.get("precautions", [])
+        prec_str = ", ".join(precautions) if isinstance(precautions, list) else str(precautions)
+        prec_lower = prec_str.lower()
+
+        combined_text = f"{name_lower} {desc_lower} {spec_lower} {prec_lower}"
+        combined_tokens = set(re.findall(r"[a-z0-9]+", combined_text))
+
+        score = 0
+        for kw in unique_keywords:
+            if kw in name_lower:
+                score += 3
+            elif kw in combined_tokens:
+                score += 2
+            elif len(kw) >= 4 and kw in combined_text:
+                score += 1
+
+        if score > 0:
+            scored_matches.append((score, name, info, prec_str))
+
+    scored_matches.sort(key=lambda x: x[0], reverse=True)
+
     lines = []
-    for name, sim, data in similarities[:limit]:
-        prec_str = ", ".join(data["precautions"]) if isinstance(data["precautions"], list) else str(data["precautions"])
-        lines.append(f"Disease: {name}. Sim score: {sim:.2f}. Description: {data['description']}. Specialist: {data['specialist']}. Precautions: {prec_str}")
-        
+    for score, name, info, prec_str in scored_matches[:limit]:
+        lines.append(
+            f"Disease: {name}. Keyword score: {score}. Description: {info.get('description', '')}. "
+            f"Specialist: {info.get('specialist', 'General Physician')}. Precautions: {prec_str}"
+        )
+
     return "\n".join(lines)
 
 class PredictRequest(BaseModel):
@@ -527,45 +545,24 @@ class RecommendationResponse(BaseModel):
     specialty: str
     specialist: str
 
-def _dataset_prediction(query_str: str) -> PredictResponse:
+def _unavailable_prediction() -> PredictResponse:
     """
-    Fallback prediction using only the embedded dataset (no AI models).
-    Uses cosine similarity via NumPy to find the closest disease match.
+    Safe unavailable response when AI models are unavailable or exhausted.
     """
-    print("WARNING: Using dataset-only prediction (AI models unavailable/exhausted).")
-    top_match = "Influenza"
-    if model and DISEASE_EMBEDDINGS:
-        query_emb = model.encode([query_str])[0]
-        best_sim = -1.0
-        for name, data in DISEASE_EMBEDDINGS.items():
-            emb = data["embedding"]
-            sim = np.dot(query_emb, emb) / (np.linalg.norm(query_emb) * np.linalg.norm(emb))
-            if sim > best_sim:
-                best_sim = sim
-                top_match = name
-
-    info = DISEASES_KB.get(top_match, {
-        "specialist": "General Physician",
-        "description": "A medical condition matched by symptoms similarity.",
-        "precautions": ["rest well", "stay hydrated", "consult physician"]
-    })
-
+    print("WARNING: AI models unavailable/exhausted. Returning unavailable response.")
     return PredictResponse(
-        success=True,
-        follow_up_required=False,
-        predictions=[
-            DiseasePrediction(
-                disease=top_match,
-                confidence=0.85,
-                severity="Medium",
-                specialist=info["specialist"],
-                description=info["description"],
-                precautions=info["precautions"]
-            )
-        ],
-        disclaimer="Disclaimer: This prediction is for informational purposes only (Dataset-based fallback).",
-        model_used="Dataset"
+        success=False,
+        follow_up_required=True,
+        follow_up_question=None,
+        predictions=[],
+        disclaimer="Disclaimer: This prediction is for informational purposes only and is not a substitute for professional medical advice, diagnosis, or treatment. AI prediction service is currently unavailable.",
+        model_used="Unavailable"
     )
+
+@app.get("/")
+@app.get("/health")
+def health_check():
+    return {"status": "ok", "service": "AegisHealthAI Prediction Service"}
 
 @app.get("/symptoms")
 def get_symptoms():
@@ -573,28 +570,28 @@ def get_symptoms():
 
 @app.post("/predict", response_model=PredictResponse)
 def predict(request: PredictRequest):
-    print("\n--- NEW GEMINI PREDICTION REQUEST ---")
-    print("Raw symptoms text:", request.symptoms_text)
-    print("Selected tags:", request.symptoms_tags)
-    
+    print("\n--- NEW AI PREDICTION REQUEST ---")
+    print("Symptoms text length:", len(request.symptoms_text))
+    print("Selected tags count:", len(request.symptoms_tags))
+
     if not request.symptoms_text.strip() and not request.symptoms_tags:
         raise HTTPException(status_code=400, detail="Symptoms inputs cannot be empty.")
 
-    # 1. Query NumPy Vector Search to retrieve similar diseases based on symptoms embedding
+    # 1. Query keyword-based retrieval to find matching diseases from DISEASES_KB
     query_terms = []
     if request.symptoms_text:
         query_terms.append(request.symptoms_text)
     if request.symptoms_tags:
         query_terms.append(" ".join(request.symptoms_tags))
-    
-    query_str = " ".join(query_terms)
-    context_text = get_similar_diseases_numpy(query_str, limit=5)
-    print("Retrieved semantic context matches:\n", context_text)
 
-    # 2. Invoke Gemini model (or fall back to dataset if no API key)
-    if not gemini_client:
-        print("WARNING: Gemini model not initialized. Using dataset-only prediction.")
-        return _dataset_prediction(query_str)
+    query_str = " ".join(query_terms)
+    context_text = retrieve_matching_diseases(query_str, limit=5)
+    prompt_context = context_text if context_text else "No direct keyword matches found in the local clinical knowledge base."
+
+    # 2. Check AI provider availability
+    if not gemini_client and not openai_client:
+        print("WARNING: No AI client initialized. Returning unavailable response.")
+        return _unavailable_prediction()
 
     # Build prompt
     prompt = f"""
@@ -602,7 +599,7 @@ You are a highly experienced clinical diagnostic AI system.
 You will evaluate the patient's symptoms against a medical knowledge base of known diseases and output your assessment in a strict JSON format.
 
 Available context of matched diseases from our clinical database:
-{context_text}
+{prompt_context}
 
 Patient inputs:
 - Stated symptoms (Free text): {request.symptoms_text}
@@ -640,46 +637,61 @@ Return ONLY a valid JSON object matching the schema below. Do not include markdo
 }}
 """
 
-    # Try AI prediction; fall back to dataset if all AI models are unavailable/exhausted
+    # Try AI prediction; return unavailable response if all AI models are unavailable/exhausted
     ai_raw = None
     try:
         response = _call_gemini(prompt, generation_config={"response_mime_type": "application/json"})
         ai_raw = response.text
     except Exception as e:
-        print(f"AI prediction failed (quota exhausted or models unavailable): {e}. Falling back to dataset-only prediction.")
+        print(f"AI prediction failed ({type(e).__name__}). Returning unavailable response.")
 
     if ai_raw is None:
-        return _dataset_prediction(query_str)
+        return _unavailable_prediction()
 
     try:
         result_json = clean_and_parse_json(ai_raw)
-        print("Gemini response parsed successfully.")
-        
+        print("AI response parsed successfully.")
+
+        follow_up_req = bool(result_json.get("follow_up_required", False))
+        raw_predictions = result_json.get("predictions", [])
+        if not isinstance(raw_predictions, list):
+            raw_predictions = []
+
         # Clean/normalize specialist name according to specifications
-        if "predictions" in result_json:
-            for p in result_json["predictions"]:
-                raw_spec = p.get("specialist", "General Physician")
-                cleaned_spec = SPECIALIST_CLEANUP.get(raw_spec, raw_spec)
-                if cleaned_spec not in SPECIALIST_MAPPING.values():
-                    cleaned_spec = "General Physician"
-                p["specialist"] = cleaned_spec
+        normalized_predictions = []
+        for p in raw_predictions:
+            if not isinstance(p, dict) or not p.get("disease"):
+                continue
+            raw_spec = p.get("specialist", "General Physician")
+            cleaned_spec = SPECIALIST_CLEANUP.get(raw_spec, raw_spec)
+            if cleaned_spec not in SPECIALIST_MAPPING.values():
+                cleaned_spec = "General Physician"
+            p["specialist"] = cleaned_spec
+            normalized_predictions.append(p)
+
+        if not follow_up_req and not normalized_predictions:
+            print("Warning: AI returned empty predictions without follow-up request.")
+            return _unavailable_prediction()
 
         return PredictResponse(
             success=True,
-            follow_up_required=result_json.get("follow_up_required", False),
+            follow_up_required=follow_up_req,
             follow_up_question=result_json.get("follow_up_question"),
-            predictions=result_json.get("predictions", []),
-            disclaimer=result_json.get("disclaimer", "This prediction is for informational purposes only and is not a substitute for professional medical advice."),
+            predictions=normalized_predictions,
+            disclaimer=(
+                result_json.get("disclaimer")
+                or "This prediction is for informational purposes only and is not a substitute for professional medical advice, diagnosis, or treatment."
+            ),
             model_used="AI"
         )
     except Exception as e:
-        print("Error evaluating predictions with Gemini API:", e)
-        raise HTTPException(status_code=500, detail="failed due to poor internet connection, check your connection again")
+        print(f"Error parsing AI predictions ({type(e).__name__}).")
+        return _unavailable_prediction()
 
 @app.post("/follow-up-question", response_model=FollowUpResponse)
 def follow_up_question(request: FollowUpRequest):
     print("\n--- DYNAMIC FOLLOW-UP QUESTION REQUEST ---")
-    if not gemini_client:
+    if not gemini_client and not openai_client:
         return FollowUpResponse(question="Could you please provide more details about the duration and intensity of your symptoms?")
 
     prompt = f"""
@@ -692,24 +704,32 @@ Generate a single intelligent, warm, clinical follow-up question to help narrow 
 """
     try:
         response = _call_gemini(prompt)
-        question = response.text.strip()
+        question = (response.text or "").strip()
+        if not question:
+            raise ValueError("Empty follow-up response.")
         return FollowUpResponse(question=question)
     except Exception as e:
-        print("Error generating follow-up question:", e)
+        print(f"Error generating follow-up question ({type(e).__name__}).")
         return FollowUpResponse(question="Are you experiencing any other symptoms, such as fever, pain, or dizziness?")
 
 @app.post("/doctor-recommendation", response_model=RecommendationResponse)
 def doctor_recommendation(request: RecommendationRequest):
     disease = request.disease
     print(f"\n--- SPECIALIST DOCTOR RECOMMENDATION FOR: {disease} ---")
-    
-    # 1. Resolve matching category specialist from local KB
+
+    # 1. Resolve matching category specialist from knowledge base
     specialist = "General Physician"
-    
+
     info = DISEASES_KB.get(disease)
+    if not info and disease:
+        disease_lower = disease.strip().lower()
+        for kb_name, kb_info in DISEASES_KB.items():
+            if kb_name.lower() == disease_lower:
+                info = kb_info
+                break
     if info:
-        specialist = info["specialist"]
-    
+        specialist = info.get("specialist", "General Physician")
+
     # Specialty reverse mapping to match our database DoctorSpecialization
     specialist_to_specialty = {
         "Cardiologist": "Cardiology",
@@ -719,9 +739,9 @@ def doctor_recommendation(request: RecommendationRequest):
         "Gastroenterologist": "Gastroenterology",
         "General Physician": "Internal Medicine"
     }
-    
+
     specialty = specialist_to_specialty.get(specialist, "Internal Medicine")
-    
+
     return RecommendationResponse(
         specialty=specialty,
         specialist=specialist
@@ -753,61 +773,12 @@ def parse_prescription(request: ParsePrescriptionRequest):
             error="Input text is empty."
         )
 
-    if not gemini_client:
-        # Mock fallback if Gemini is not configured
-        print("WARNING: Gemini model not initialized. Using fallback parsing.")
-        text_lower = request.text.lower()
-        
-        # Check if it has any medical hints
-        has_rx = "rx" in text_lower or "prescription" in text_lower or "medication" in text_lower or "take" in text_lower or "mg" in text_lower or "dr." in text_lower or "doctor" in text_lower
-        if not has_rx:
-            return ParsePrescriptionResponse(
-                success=True,
-                is_prescription=False,
-                error="Invalid prescription: could not find medical markers."
-            )
-            
-        # Try to find a disease
-        matched_disease = "General"
-        for d in DISEASES_KB.keys():
-            if d.lower() in text_lower:
-                matched_disease = d
-                break
-                
-        # Try to find doctor name
-        import re
-        doc_match = re.search(r"(?:dr\.|dr|doctor)\s+([a-zA-Z]+(?:\s+[a-zA-Z]+)?)", request.text, re.IGNORECASE)
-        doctor_name = f"Dr. {doc_match.group(1).title()}" if doc_match else None
-        
-        # Find medications
-        meds = []
-        for m in ["lisinopril", "metformin", "benzoyl peroxide", "paracetamol", "aspirin", "ibuprofen", "amoxicillin"]:
-            if m in text_lower:
-                for line in request.text.split("\n"):
-                    if m in line.lower():
-                        meds.append(line.strip())
-                        break
-        if not meds:
-            meds = ["Prescribed medication"]
-
-        # Find precautions and symptoms
-        info = DISEASES_KB.get(matched_disease, {"precautions": ["consult a doctor"], "specialist": "General Physician"})
-        precautions = info.get("precautions", ["consult a doctor"])
-        
-        sympts = []
-        for s in symptoms_list:
-            if s.replace("_", " ") in text_lower:
-                sympts.append(s)
-        
+    if not gemini_client and not openai_client:
+        print("WARNING: No AI client initialized. Prescription parsing unavailable.")
         return ParsePrescriptionResponse(
-            success=True,
-            is_prescription=True,
-            patient_name="Alex Rivera", 
-            doctor_name=doctor_name,
-            disease=matched_disease,
-            medications=meds,
-            symptoms=sympts[:3],
-            precautions=precautions
+            success=False,
+            is_prescription=False,
+            error="AI prescription parsing service is currently unavailable. Please try again later."
         )
 
     # Compile the list of diseases and symptoms for Gemini
@@ -856,7 +827,7 @@ Output Schema:
         response = _call_gemini(prompt, generation_config={"response_mime_type": "application/json"})
         
         result_json = clean_and_parse_json(response.text)
-        print("OCR parse successful:", result_json)
+        print("OCR parse successful.")
         
         return ParsePrescriptionResponse(
             success=True,
@@ -864,18 +835,19 @@ Output Schema:
             patient_name=result_json.get("patient_name"),
             doctor_name=result_json.get("doctor_name"),
             disease=result_json.get("disease"),
-            medications=result_json.get("medications", []),
-            symptoms=result_json.get("symptoms", []),
-            precautions=result_json.get("precautions", [])
+            medications=result_json.get("medications") or [],
+            symptoms=result_json.get("symptoms") or [],
+            precautions=result_json.get("precautions") or []
         )
     except Exception as e:
-        print("Error parsing prescription with Gemini:", e)
+        print(f"Error parsing prescription with AI ({type(e).__name__}).")
         return ParsePrescriptionResponse(
             success=False,
             is_prescription=False,
-            error=f"Gemini evaluation failed: {str(e)}"
+            error="AI prescription parsing failed. Please try again later."
         )
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    port = int(os.environ.get("PORT", 8000))
+    uvicorn.run(app, host="0.0.0.0", port=port)

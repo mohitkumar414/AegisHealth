@@ -1,8 +1,26 @@
 import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@/lib/auth";
 import { db } from "@/lib/db";
+import {
+  PREDICTION_UNAVAILABLE_MESSAGE,
+  getValidPredictions,
+  isBackendPredictionUnavailable,
+} from "@/lib/prediction-fallback";
 
 const getApiUrl = () => (process.env.PREDICTION_API_URL || "http://localhost:8000").replace(/\/$/, "");
+
+function buildUnavailableResponse(status = 503) {
+  return NextResponse.json(
+    {
+      success: false,
+      unavailable: true,
+      model_used: "Unavailable",
+      predictions: [],
+      error: PREDICTION_UNAVAILABLE_MESSAGE,
+    },
+    { status }
+  );
+}
 
 export async function POST(req: NextRequest) {
   try {
@@ -42,13 +60,15 @@ export async function POST(req: NextRequest) {
       });
 
       if (!fastapiResponse.ok) {
-        return NextResponse.json(
-          { error: "failed due to poor internet connection, check your connection again" },
-          { status: fastapiResponse.status }
+        return buildUnavailableResponse(
+          fastapiResponse.status >= 400 && fastapiResponse.status < 500 ? fastapiResponse.status : 503
         );
       }
 
       const followUpData = await fastapiResponse.json();
+      if (typeof followUpData?.question !== "string" || followUpData.question.trim() === "") {
+        return buildUnavailableResponse(503);
+      }
       return NextResponse.json({ success: true, ...followUpData });
     }
 
@@ -67,16 +87,15 @@ export async function POST(req: NextRequest) {
     });
 
     if (!fastapiResponse.ok) {
-      return NextResponse.json(
-        { error: "failed due to poor internet connection, check your connection again" },
-        { status: fastapiResponse.status }
+      return buildUnavailableResponse(
+        fastapiResponse.status >= 400 && fastapiResponse.status < 500 ? fastapiResponse.status : 503
       );
     }
 
     const predictionData = await fastapiResponse.json();
 
-    if (!predictionData.success) {
-      return NextResponse.json({ error: "failed due to poor internet connection, check your connection again" }, { status: 500 });
+    if (isBackendPredictionUnavailable(predictionData)) {
+      return buildUnavailableResponse(503);
     }
 
     // If Gemini requests a follow-up, return it without saving a diagnostic record yet
@@ -91,9 +110,13 @@ export async function POST(req: NextRequest) {
     }
 
     // 5. Try to find if a Disease catalog entry matches the top prognosis
-    const topPrediction = predictionData.predictions?.[0];
-    const topDiseaseName = topPrediction?.disease || "Unknown";
-    const topConfidence = topPrediction?.confidence || 0.5;
+    const validPredictions = getValidPredictions(predictionData.predictions);
+    const topPrediction = validPredictions[0];
+    if (!topPrediction) {
+      return buildUnavailableResponse(503);
+    }
+    const topDiseaseName = topPrediction.disease;
+    const topConfidence = typeof topPrediction.confidence === "number" ? topPrediction.confidence : 0;
     const modelUsed = predictionData.model_used || "AI";
 
     const dbDisease = await db.disease.findFirst({
@@ -110,7 +133,7 @@ export async function POST(req: NextRequest) {
         modelName: isDatasetFallback ? "Dataset Symptom Matcher" : "Gemini AI Symptom Analyzer",
         modelRef: isDatasetFallback ? "dataset-vector-fallback" : "gemini-2.0-flash",
         notes: JSON.stringify({
-          predictions: predictionData.predictions,
+          predictions: validPredictions,
           disclaimer: predictionData.disclaimer,
           symptomsText: symptomsText,
           symptomsTags: symptoms,
@@ -133,15 +156,12 @@ export async function POST(req: NextRequest) {
           confidence: topConfidence
         }
       },
-      aiResults: { ...predictionData, model_used: modelUsed },
+      aiResults: { ...predictionData, predictions: validPredictions, model_used: modelUsed },
       symptomsEvaluated: symptoms || []
     });
   } catch (error) {
     console.error("AI Prediction Route Error:", error);
-    return NextResponse.json(
-      { error: "failed due to poor internet connection, check your connection again" },
-      { status: 500 }
-    );
+    return buildUnavailableResponse(503);
   }
 }
 

@@ -25,6 +25,11 @@ import {
 } from "lucide-react";
 import { getDoctorRecommendations, type RecommendedDoctor } from "@/features/doctors/actions/recommend-doctors";
 import { bookAppointmentAction } from "@/features/doctors/actions/book-appointment";
+import {
+  PREDICTION_UNAVAILABLE_MESSAGE,
+  getValidPredictions,
+  parseClientPredictionResponse,
+} from "@/lib/prediction-fallback";
 
 // Pre-define symptom category groupings for clean UX rather than a raw list of 132 items
 const SYMPTOM_CATEGORIES: { [key: string]: string[] } = {
@@ -206,6 +211,43 @@ export default function PredictionPage() {
     }
   };
 
+  const showUnavailableFallback = () => {
+    setResults(null);
+    setAiResults(null);
+    setFollowUpQuestion(null);
+    setRecommendations(null);
+    setError(PREDICTION_UNAVAILABLE_MESSAGE);
+    toast.error(PREDICTION_UNAVAILABLE_MESSAGE);
+  };
+
+  const applyPredictionResponse = async (ok: boolean, data: unknown, isFollowUp: boolean) => {
+    const outcome = parseClientPredictionResponse(ok, data);
+
+    if (outcome.status === "unavailable") {
+      showUnavailableFallback();
+      return;
+    }
+
+    if (outcome.status === "follow_up") {
+      setFollowUpQuestion(outcome.followUpQuestion);
+      if (isFollowUp) {
+        setFollowUpHistory(prev => [...prev, { role: "assistant" as const, content: outcome.followUpQuestion }]);
+      } else {
+        setFollowUpHistory([{ role: "assistant", content: outcome.followUpQuestion }]);
+      }
+      toast.info("AI requests additional symptom details.");
+      return;
+    }
+
+    setResults(outcome.predictions as PredictionResult);
+    setAiResults(outcome.aiResults);
+    if (isFollowUp) {
+      setFollowUpQuestion(null);
+    }
+    toast.success("Diagnostics completed successfully!");
+    await fetchDoctorRecommendations(outcome.primaryDisease);
+  };
+
   const handlePredict = async () => {
     if (selectedSymptoms.length === 0 && !symptomsText.trim()) {
       toast.error("Please enter a symptom description or check at least one symptom tag.");
@@ -220,21 +262,18 @@ export default function PredictionPage() {
     setRecommendations(null);
     setError(null);
 
-    // Sequence mock loader logs for premium Linear/Stripe style real-time UX
     const steps = [
       "Contacting secure AegisHealth AI gateway...",
-      "Generating semantic embeddings of symptoms...",
-      "Searching clinical knowledge vector database...",
-      "Retrieving clinical case context...",
-      "Running AI diagnostic engine...",
-      "Evaluating severity levels & emergency warnings...",
-      "Logging diagnostic event in PostgreSQL..."
+      "Evaluating reported symptoms...",
+      "Checking clinical diagnostic service...",
+      "Waiting for prediction response..."
     ];
-
-    for (let i = 0; i < steps.length; i++) {
-      setAnalysisStep(steps[i]);
-      await new Promise(resolve => setTimeout(resolve, 500));
-    }
+    let stepIndex = 0;
+    setAnalysisStep(steps[0]);
+    const stepInterval = setInterval(() => {
+      stepIndex = Math.min(stepIndex + 1, steps.length - 1);
+      setAnalysisStep(steps[stepIndex]);
+    }, 650);
 
     try {
       const res = await fetch("/api/predict", {
@@ -246,33 +285,18 @@ export default function PredictionPage() {
         }),
       });
 
-      const data = await res.json();
-      
-      if (res.ok && data.success) {
-        if (data.follow_up_required) {
-          setFollowUpQuestion(data.follow_up_question);
-          setFollowUpHistory([{ role: "assistant", content: data.follow_up_question }]);
-          toast.info("AI requests additional symptom details.");
-        } else {
-          setResults(data.predictions);
-          setAiResults(data.aiResults);
-          toast.success("Diagnostics completed successfully!");
-          
-          const primaryDisease = data.aiResults?.predictions?.[0]?.disease;
-          if (primaryDisease) {
-            await fetchDoctorRecommendations(primaryDisease);
-          }
-        }
-      } else {
-        const errorMsg = "failed due to poor internet connection, check your connection again";
-        setError(errorMsg);
-        toast.error(errorMsg);
+      let data: unknown = null;
+      try {
+        data = await res.json();
+      } catch {
+        data = null;
       }
+
+      await applyPredictionResponse(res.ok, data, false);
     } catch {
-      const errorMsg = "failed due to poor internet connection, check your connection again";
-      setError(errorMsg);
-      toast.error(errorMsg);
+      showUnavailableFallback();
     } finally {
+      clearInterval(stepInterval);
       setIsAnalyzing(false);
     }
   };
@@ -302,33 +326,16 @@ export default function PredictionPage() {
         }),
       });
 
-      const data = await res.json();
-      
-      if (res.ok && data.success) {
-        if (data.follow_up_required) {
-          setFollowUpQuestion(data.follow_up_question);
-          setFollowUpHistory(prev => [...prev, { role: "assistant" as const, content: data.follow_up_question }]);
-          toast.info("AI requests additional symptom details.");
-        } else {
-          setResults(data.predictions);
-          setAiResults(data.aiResults);
-          setFollowUpQuestion(null);
-          toast.success("Diagnostics completed successfully!");
-          
-          const primaryDisease = data.aiResults?.predictions?.[0]?.disease;
-          if (primaryDisease) {
-            await fetchDoctorRecommendations(primaryDisease);
-          }
-        }
-      } else {
-        const errorMsg = "failed due to poor internet connection, check your connection again";
-        setError(errorMsg);
-        toast.error(errorMsg);
+      let data: unknown = null;
+      try {
+        data = await res.json();
+      } catch {
+        data = null;
       }
+
+      await applyPredictionResponse(res.ok, data, true);
     } catch {
-      const errorMsg = "failed due to poor internet connection, check your connection again";
-      setError(errorMsg);
-      toast.error(errorMsg);
+      showUnavailableFallback();
     } finally {
       setIsFollowUpLoading(false);
     }
@@ -569,7 +576,7 @@ export default function PredictionPage() {
                     <Button 
                       variant="vital" 
                       onClick={handlePredict} 
-                      disabled={isAnalyzing}
+                      disabled={isAnalyzing || isFollowUpLoading}
                       className="w-full text-xs font-semibold h-9 cursor-pointer"
                     >
                       {isAnalyzing ? (
@@ -600,6 +607,8 @@ export default function PredictionPage() {
                   initial={{ opacity: 0, y: 10 }}
                   animate={{ opacity: 1, y: 0 }}
                   exit={{ opacity: 0 }}
+                  role="status"
+                  aria-live="polite"
                 >
                   <Card className="border-health-blue/20 bg-health-blue/5">
                     <CardContent className="p-4 flex items-center gap-3">
@@ -621,16 +630,18 @@ export default function PredictionPage() {
                   initial={{ opacity: 0, y: 10 }}
                   animate={{ opacity: 1, y: 0 }}
                   exit={{ opacity: 0 }}
+                  role="alert"
+                  aria-live="assertive"
                 >
-                  <Card className="border-red-500/30 shadow-md bg-red-500/5">
-                    <CardHeader className="pb-3 border-b border-red-500/20 bg-red-500/5">
-                      <CardTitle className="text-sm font-semibold flex items-center gap-2 text-red-600">
-                        <ShieldAlert className="h-4 w-4" />
-                        Analysis Failed
+                  <Card className="border-amber-500/30 shadow-md bg-amber-500/5">
+                    <CardHeader className="pb-3 border-b border-amber-500/20 bg-amber-500/5">
+                      <CardTitle className="text-sm font-semibold flex items-center gap-2 text-amber-700 dark:text-amber-400">
+                        <ShieldAlert className="h-4 w-4 shrink-0" />
+                        AI Prediction Unavailable
                       </CardTitle>
                     </CardHeader>
                     <CardContent className="p-4">
-                      <p className="text-xs text-red-600 font-semibold leading-relaxed">
+                      <p className="text-xs text-foreground font-medium leading-relaxed">
                         {error}
                       </p>
                     </CardContent>
@@ -694,6 +705,12 @@ export default function PredictionPage() {
                           {isFollowUpLoading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : "Send"}
                         </Button>
                       </form>
+                      {isFollowUpLoading && (
+                        <div role="status" aria-live="polite" className="flex items-center gap-2 text-[10px] text-muted-foreground">
+                          <Loader2 className="h-3 w-3 animate-spin text-health-blue" />
+                          <span>Evaluating your follow-up response...</span>
+                        </div>
+                      )}
                     </CardContent>
                   </Card>
                 </motion.div>
@@ -702,7 +719,7 @@ export default function PredictionPage() {
 
             {/* Gemini Predictions Results card */}
             <AnimatePresence>
-              {aiResults && aiResults.predictions && (
+              {!error && aiResults && aiResults.model_used !== "Unavailable" && getValidPredictions(aiResults.predictions).length > 0 && (
                 <motion.div
                   initial={{ opacity: 0, scale: 0.95 }}
                   animate={{ opacity: 1, scale: 1 }}
@@ -776,7 +793,7 @@ export default function PredictionPage() {
                                       Recommended Action & Precautions:
                                     </span>
                                     <ul className="grid grid-cols-1 gap-1 pl-1">
-                                      {p.precautions.map((item: string) => (
+                                      {(p.precautions ?? []).map((item: string) => (
                                         <li key={item} className="flex items-start gap-1.5">
                                           <Check className="h-3 w-3 text-emerald-500 shrink-0 mt-0.5" />
                                           <span>{item}</span>

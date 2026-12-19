@@ -8,6 +8,8 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from fastapi.testclient import TestClient
+from google.genai import errors as genai_errors
+from google.genai import types as genai_types
 
 SERVICE_DIR = Path(__file__).resolve().parent
 if str(SERVICE_DIR) not in sys.path:
@@ -29,6 +31,10 @@ class TestPredictionServiceOptimization(unittest.TestCase):
             "import pandas",
             'patient_name="Alex Rivera"',
             "Prescribed medication",
+            "gemini-2.0-flash",
+            "gemini-1.5-flash",
+            "gemini-2.0-flash-lite-preview-02-05",
+            "gemini-1.5-pro",
         ]:
             self.assertNotIn(forbidden, source)
 
@@ -282,6 +288,442 @@ class TestPredictionServiceOptimization(unittest.TestCase):
             "monitor blood glucose regularly",
         ]:
             self.assertNotIn(sensitive, logs)
+
+    def test_gemini_model_config_defaults_and_env_overrides(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GEMINI_MODEL", None)
+            os.environ.pop("GEMINI_FALLBACK_MODELS", None)
+            self.assertEqual(
+                main._get_gemini_models(),
+                ["gemini-3.8-flash", "gemini-3.5-flash-lite"],
+            )
+
+        with patch.dict(
+            os.environ,
+            {
+                "GEMINI_MODEL": "custom-primary",
+                "GEMINI_FALLBACK_MODELS": "custom-primary, custom-fallback-1, , custom-fallback-2",
+            },
+            clear=False,
+        ):
+            self.assertEqual(
+                main._get_gemini_models(),
+                ["custom-primary", "custom-fallback-1", "custom-fallback-2"],
+            )
+
+        with patch.dict(
+            os.environ,
+            {"GEMINI_MODEL": "custom-only", "GEMINI_FALLBACK_MODELS": ""},
+            clear=False,
+        ):
+            self.assertEqual(main._get_gemini_models(), ["custom-only"])
+
+    def test_gemini_primary_model_success_with_typed_config(self):
+        mock_gemini = MagicMock()
+        mock_gemini.models.generate_content.return_value = MagicMock(
+            text='{"follow_up_required": false, "follow_up_question": null, "predictions": [{"disease": "Migraine", "confidence": 0.88, "severity": "Medium", "emergency_warning": null, "specialist": "Neurologist", "description": "Recurring headache disorder.", "precautions": ["rest"]}], "disclaimer": "Informational only."}'
+        )
+
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch.object(main, "gemini_client", mock_gemini),
+            patch.object(main, "openai_client", None),
+        ):
+            os.environ.pop("GEMINI_MODEL", None)
+            os.environ.pop("GEMINI_FALLBACK_MODELS", None)
+            with TestClient(main.app) as client:
+                res = client.post(
+                    "/predict",
+                    json={"symptoms_text": "throbbing headache", "symptoms_tags": ["headache"]},
+                )
+
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertTrue(data["success"])
+        self.assertEqual(data["predictions"][0]["disease"], "Migraine")
+        self.assertEqual(mock_gemini.models.generate_content.call_count, 1)
+        call_kwargs = mock_gemini.models.generate_content.call_args.kwargs
+        self.assertEqual(call_kwargs["model"], "gemini-3.8-flash")
+        self.assertIsInstance(call_kwargs["config"], genai_types.GenerateContentConfig)
+        self.assertEqual(call_kwargs["config"].response_mime_type, "application/json")
+
+    def test_gemini_404_moves_immediately_to_fallback(self):
+        not_found = genai_errors.ClientError(
+            404,
+            {"error": {"code": 404, "status": "NOT_FOUND", "message": "Model not found"}},
+        )
+        ok_resp = MagicMock(
+            text='{"follow_up_required": false, "follow_up_question": null, "predictions": [{"disease": "Common Cold", "confidence": 0.75, "severity": "Low", "emergency_warning": null, "specialist": "Pulmonologist", "description": "Viral infection.", "precautions": ["rest"]}], "disclaimer": "Informational only."}'
+        )
+        mock_gemini = MagicMock()
+        mock_gemini.models.generate_content.side_effect = [not_found, ok_resp]
+
+        buf = io.StringIO()
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch.object(main, "gemini_client", mock_gemini),
+            patch.object(main, "openai_client", None),
+            patch.object(main.time, "sleep") as mock_sleep,
+            contextlib.redirect_stdout(buf),
+        ):
+            os.environ.pop("GEMINI_MODEL", None)
+            os.environ.pop("GEMINI_FALLBACK_MODELS", None)
+            with TestClient(main.app) as client:
+                res = client.post(
+                    "/predict",
+                    json={"symptoms_text": "runny nose", "symptoms_tags": ["cough"]},
+                )
+
+        self.assertEqual(res.status_code, 200)
+        self.assertTrue(res.json()["success"])
+        models_called = [c.kwargs["model"] for c in mock_gemini.models.generate_content.call_args_list]
+        self.assertEqual(models_called, ["gemini-3.8-flash", "gemini-3.5-flash-lite"])
+        mock_sleep.assert_not_called()
+        logs = buf.getvalue()
+        self.assertIn("category=model_unavailable", logs)
+        self.assertIn("http_status=404", logs)
+        self.assertIn("api_status=NOT_FOUND", logs)
+
+    def test_gemini_auth_errors_fail_fast_without_fallback(self):
+        auth_cases = [
+            (401, "UNAUTHENTICATED", "Request had invalid authentication credentials."),
+            (403, "PERMISSION_DENIED", "The caller does not have permission."),
+            (400, "INVALID_ARGUMENT", "API key not valid. Please pass a valid API key."),
+        ]
+        for code, status, msg in auth_cases:
+            with self.subTest(code=code, status=status):
+                err = genai_errors.ClientError(
+                    code,
+                    {"error": {"code": code, "status": status, "message": msg}},
+                )
+                mock_gemini = MagicMock()
+                mock_gemini.models.generate_content.side_effect = err
+
+                buf = io.StringIO()
+                with (
+                    patch.dict(os.environ, {}, clear=False),
+                    patch.object(main, "gemini_client", mock_gemini),
+                    patch.object(main, "openai_client", None),
+                    patch.object(main.time, "sleep") as mock_sleep,
+                    contextlib.redirect_stdout(buf),
+                ):
+                    os.environ.pop("GEMINI_MODEL", None)
+                    os.environ.pop("GEMINI_FALLBACK_MODELS", None)
+                    with TestClient(main.app) as client:
+                        res = client.post(
+                            "/predict",
+                            json={"symptoms_text": "fever", "symptoms_tags": ["chills"]},
+                        )
+
+                self.assertEqual(res.status_code, 200)
+                data = res.json()
+                self.assertFalse(data["success"])
+                self.assertEqual(data["model_used"], "Unavailable")
+                self.assertEqual(mock_gemini.models.generate_content.call_count, 1)
+                mock_sleep.assert_not_called()
+                logs = buf.getvalue()
+                self.assertIn("category=auth_error", logs)
+                self.assertIn(f"http_status={code}", logs)
+                self.assertIn(f"api_status={status}", logs)
+
+    def test_gemini_invalid_request_stops_without_retries(self):
+        err = genai_errors.ClientError(
+            400,
+            {"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": "Invalid JSON field."}},
+        )
+        mock_gemini = MagicMock()
+        mock_gemini.models.generate_content.side_effect = err
+
+        buf = io.StringIO()
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch.object(main, "gemini_client", mock_gemini),
+            patch.object(main, "openai_client", None),
+            patch.object(main.time, "sleep") as mock_sleep,
+            contextlib.redirect_stdout(buf),
+        ):
+            os.environ.pop("GEMINI_MODEL", None)
+            os.environ.pop("GEMINI_FALLBACK_MODELS", None)
+            with TestClient(main.app) as client:
+                res = client.post(
+                    "/predict",
+                    json={"symptoms_text": "cough", "symptoms_tags": ["cough"]},
+                )
+
+        self.assertEqual(res.status_code, 200)
+        self.assertFalse(res.json()["success"])
+        self.assertEqual(mock_gemini.models.generate_content.call_count, 1)
+        mock_sleep.assert_not_called()
+        logs = buf.getvalue()
+        self.assertIn("category=invalid_request", logs)
+        self.assertIn("http_status=400", logs)
+        self.assertIn("api_status=INVALID_ARGUMENT", logs)
+
+    def test_gemini_429_bounded_retries_then_fallback_success(self):
+        rate_err = genai_errors.ClientError(
+            429,
+            {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Quota exceeded."}},
+        )
+        ok_resp = MagicMock(
+            text='{"follow_up_required": false, "follow_up_question": null, "predictions": [{"disease": "Allergy", "confidence": 0.7, "severity": "Low", "emergency_warning": null, "specialist": "Pulmonologist", "description": "Immune reaction.", "precautions": ["avoid allergens"]}], "disclaimer": "Informational only."}'
+        )
+        mock_gemini = MagicMock()
+        mock_gemini.models.generate_content.side_effect = [rate_err, rate_err, rate_err, ok_resp]
+
+        buf = io.StringIO()
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch.object(main, "gemini_client", mock_gemini),
+            patch.object(main, "openai_client", None),
+            patch.object(main.time, "sleep") as mock_sleep,
+            contextlib.redirect_stdout(buf),
+        ):
+            os.environ.pop("GEMINI_MODEL", None)
+            os.environ.pop("GEMINI_FALLBACK_MODELS", None)
+            with TestClient(main.app) as client:
+                res = client.post(
+                    "/predict",
+                    json={"symptoms_text": "sneezing", "symptoms_tags": ["continuous_sneezing"]},
+                )
+
+        self.assertEqual(res.status_code, 200)
+        self.assertTrue(res.json()["success"])
+        models_called = [c.kwargs["model"] for c in mock_gemini.models.generate_content.call_args_list]
+        self.assertEqual(
+            models_called,
+            [
+                "gemini-3.8-flash",
+                "gemini-3.8-flash",
+                "gemini-3.8-flash",
+                "gemini-3.5-flash-lite",
+            ],
+        )
+        sleep_args = [c.args[0] for c in mock_sleep.call_args_list]
+        self.assertEqual(sleep_args, [0.5, 1.0])
+        logs = buf.getvalue()
+        self.assertIn("category=rate_limit", logs)
+        self.assertIn("http_status=429", logs)
+
+    def test_gemini_5xx_bounded_retries_all_models_exhausted(self):
+        srv_err = genai_errors.ServerError(
+            503,
+            {"error": {"code": 503, "status": "UNAVAILABLE", "message": "Service temporarily unavailable."}},
+        )
+        mock_gemini = MagicMock()
+        mock_gemini.models.generate_content.side_effect = srv_err
+
+        buf = io.StringIO()
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch.object(main, "gemini_client", mock_gemini),
+            patch.object(main, "openai_client", None),
+            patch.object(main.time, "sleep") as mock_sleep,
+            contextlib.redirect_stdout(buf),
+        ):
+            os.environ.pop("GEMINI_MODEL", None)
+            os.environ.pop("GEMINI_FALLBACK_MODELS", None)
+            with TestClient(main.app) as client:
+                res = client.post(
+                    "/predict",
+                    json={"symptoms_text": "dizziness", "symptoms_tags": ["dizziness"]},
+                )
+
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertFalse(data["success"])
+        self.assertEqual(data["model_used"], "Unavailable")
+        models_called = [c.kwargs["model"] for c in mock_gemini.models.generate_content.call_args_list]
+        self.assertEqual(
+            models_called,
+            [
+                "gemini-3.8-flash",
+                "gemini-3.8-flash",
+                "gemini-3.8-flash",
+                "gemini-3.5-flash-lite",
+                "gemini-3.5-flash-lite",
+                "gemini-3.5-flash-lite",
+            ],
+        )
+        sleep_args = [c.args[0] for c in mock_sleep.call_args_list]
+        self.assertEqual(sleep_args, [0.5, 1.0, 0.5, 1.0])
+        logs = buf.getvalue()
+        self.assertIn("category=server_error", logs)
+        self.assertIn("http_status=503", logs)
+        self.assertIn("api_status=UNAVAILABLE", logs)
+
+    def test_error_logs_sanitized_no_secrets_or_patient_data(self):
+        fake_key = "AIzaSyFakeSecretKeyValue1234567890abcd"
+        err = genai_errors.ClientError(
+            403,
+            {
+                "error": {
+                    "code": 403,
+                    "status": "PERMISSION_DENIED",
+                    "message": (
+                        f"Denied for key={fake_key} "
+                        "Authorization: Bearer super_secret_token_xyz "
+                        f"raw={fake_key}"
+                    ),
+                }
+            },
+        )
+        mock_gemini = MagicMock()
+        mock_gemini.models.generate_content.side_effect = err
+
+        buf = io.StringIO()
+        with (
+            patch.dict(os.environ, {"GEMINI_API_KEY": fake_key}, clear=False),
+            patch.object(main, "gemini_client", mock_gemini),
+            patch.object(main, "openai_client", None),
+            contextlib.redirect_stdout(buf),
+        ):
+            with TestClient(main.app) as client:
+                pred_res = client.post(
+                    "/predict",
+                    json={
+                        "symptoms_text": "PrivatePatientUniqueSymptomXYZ",
+                        "symptoms_tags": ["chest_pain"],
+                    },
+                )
+                ocr_res = client.post(
+                    "/parse-prescription",
+                    json={"text": "Patient: UniquePHIJohnDoe Rx: SecretMed999"},
+                )
+
+        self.assertFalse(pred_res.json()["success"])
+        self.assertNotIn(fake_key, pred_res.text)
+        self.assertNotIn("super_secret_token_xyz", pred_res.text)
+        self.assertFalse(ocr_res.json()["success"])
+        self.assertNotIn(fake_key, ocr_res.text)
+
+        logs = buf.getvalue()
+        self.assertIn("model=gemini-3.8-flash", logs)
+        self.assertIn("http_status=403", logs)
+        self.assertIn("api_status=PERMISSION_DENIED", logs)
+        for forbidden in [
+            fake_key,
+            "super_secret_token_xyz",
+            "PrivatePatientUniqueSymptomXYZ",
+            "UniquePHIJohnDoe",
+            "SecretMed999",
+            "chest_pain",
+        ]:
+            self.assertNotIn(forbidden, logs)
+
+    def test_malformed_prescription_json_handled_safely(self):
+        mock_gemini = MagicMock()
+        mock_gemini.models.generate_content.return_value = MagicMock(text="invalid-json{{{")
+
+        with (
+            patch.object(main, "gemini_client", mock_gemini),
+            patch.object(main, "openai_client", None),
+        ):
+            with TestClient(main.app) as client:
+                res = client.post(
+                    "/parse-prescription",
+                    json={"text": "Patient: Test Rx: Something 10mg"},
+                )
+
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertFalse(data["success"])
+        self.assertFalse(data["is_prescription"])
+        self.assertIsNone(data["patient_name"])
+        self.assertIsNone(data["disease"])
+        self.assertEqual(data["medications"], [])
+
+    def test_gemini_network_errors_bounded_retries_then_fallback_and_unavailable(self):
+        ok_resp = MagicMock(
+            text='{"follow_up_required": false, "follow_up_question": null, "predictions": [{"disease": "Common Cold", "confidence": 0.7, "severity": "Low", "emergency_warning": null, "specialist": "Pulmonologist", "description": "Viral infection.", "precautions": ["rest"]}], "disclaimer": "Informational only."}'
+        )
+        max_attempts = main.GEMINI_MAX_RETRIES_PER_MODEL + 1
+        expected_backoff = [
+            main.GEMINI_BACKOFF_BASE_SECONDS * (2 ** attempt)
+            for attempt in range(main.GEMINI_MAX_RETRIES_PER_MODEL)
+        ]
+
+        # 1. TimeoutError exhausts retries on primary, then succeeds on fallback model
+        with self.subTest(case="timeout_then_fallback_success"):
+            timeout_err = TimeoutError("upstream timeout detail")
+            mock_gemini = MagicMock()
+            mock_gemini.models.generate_content.side_effect = [
+                *([timeout_err] * max_attempts),
+                ok_resp,
+            ]
+            buf = io.StringIO()
+            with (
+                patch.dict(os.environ, {}, clear=False),
+                patch.object(main, "gemini_client", mock_gemini),
+                patch.object(main, "openai_client", None),
+                patch.object(main.time, "sleep") as mock_sleep,
+                contextlib.redirect_stdout(buf),
+            ):
+                os.environ.pop("GEMINI_MODEL", None)
+                os.environ.pop("GEMINI_FALLBACK_MODELS", None)
+                with TestClient(main.app) as client:
+                    res = client.post(
+                        "/predict",
+                        json={"symptoms_text": "runny nose", "symptoms_tags": ["cough"]},
+                    )
+
+            self.assertEqual(res.status_code, 200)
+            data = res.json()
+            self.assertTrue(data["success"])
+            self.assertEqual(data["model_used"], "AI")
+            models_called = [
+                c.kwargs["model"] for c in mock_gemini.models.generate_content.call_args_list
+            ]
+            self.assertEqual(
+                models_called,
+                ["gemini-3.8-flash"] * max_attempts + ["gemini-3.5-flash-lite"],
+            )
+            sleep_args = [c.args[0] for c in mock_sleep.call_args_list]
+            self.assertEqual(sleep_args, expected_backoff)
+            logs = buf.getvalue()
+            self.assertIn("category=network_error", logs)
+            self.assertIn("message=TimeoutError", logs)
+            self.assertNotIn("upstream timeout detail", logs)
+
+        # 2. ConnectionError exhausts retries on all models, then returns safe unavailable response
+        with self.subTest(case="connection_error_all_models_exhausted"):
+            conn_err = ConnectionError("connection reset detail")
+            mock_gemini = MagicMock()
+            mock_gemini.models.generate_content.side_effect = conn_err
+            buf = io.StringIO()
+            with (
+                patch.dict(os.environ, {}, clear=False),
+                patch.object(main, "gemini_client", mock_gemini),
+                patch.object(main, "openai_client", None),
+                patch.object(main.time, "sleep") as mock_sleep,
+                contextlib.redirect_stdout(buf),
+            ):
+                os.environ.pop("GEMINI_MODEL", None)
+                os.environ.pop("GEMINI_FALLBACK_MODELS", None)
+                with TestClient(main.app) as client:
+                    res = client.post(
+                        "/predict",
+                        json={"symptoms_text": "dizziness", "symptoms_tags": ["dizziness"]},
+                    )
+
+            self.assertEqual(res.status_code, 200)
+            data = res.json()
+            self.assertFalse(data["success"])
+            self.assertTrue(data["follow_up_required"])
+            self.assertEqual(data["predictions"], [])
+            self.assertEqual(data["model_used"], "Unavailable")
+            models_called = [
+                c.kwargs["model"] for c in mock_gemini.models.generate_content.call_args_list
+            ]
+            self.assertEqual(
+                models_called,
+                ["gemini-3.8-flash"] * max_attempts + ["gemini-3.5-flash-lite"] * max_attempts,
+            )
+            sleep_args = [c.args[0] for c in mock_sleep.call_args_list]
+            self.assertEqual(sleep_args, expected_backoff + expected_backoff)
+            logs = buf.getvalue()
+            self.assertIn("category=network_error", logs)
+            self.assertIn("message=ConnectionError", logs)
+            self.assertNotIn("connection reset detail", logs)
 
 
 if __name__ == "__main__":

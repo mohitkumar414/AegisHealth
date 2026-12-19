@@ -7,7 +7,45 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 import os
 import json
 import re
+import time
 from dotenv import load_dotenv
+
+try:
+    from google.genai import errors as genai_errors
+    from google.genai import types as genai_types
+except Exception:
+    genai_errors = None
+    genai_types = None
+
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+DEFAULT_GEMINI_FALLBACK_MODELS = ("gemini-3.5-flash-lite",)
+GEMINI_MAX_RETRIES_PER_MODEL = 2
+GEMINI_BACKOFF_BASE_SECONDS = 0.5
+
+_SECRET_PATTERNS = (
+    re.compile(r"AIza[0-9A-Za-z_\-]{20,}"),
+    re.compile(r"(?i)(bearer\s+)[A-Za-z0-9\-._~+/]+=*"),
+    re.compile(r"(?i)([?&](?:key|api_key|token|access_token)=)[^&\s'\"]+"),
+    re.compile(r"(?i)((?:authorization|x-goog-api-key)\s*[:=]\s*)[^\s,;'\"]+"),
+)
+
+def _build_network_error_types() -> tuple:
+    err_types = [TimeoutError, ConnectionError]
+    for mod_name, attr_name in (
+        ("httpx2", "HTTPError"),
+        ("httpx", "HTTPError"),
+        ("requests.exceptions", "RequestException"),
+    ):
+        try:
+            mod = __import__(mod_name, fromlist=[attr_name])
+            exc_cls = getattr(mod, attr_name, None)
+            if isinstance(exc_cls, type) and issubclass(exc_cls, BaseException):
+                err_types.append(exc_cls)
+        except Exception:
+            pass
+    return tuple(err_types)
+
+_NETWORK_ERROR_TYPES = _build_network_error_types()
 
 def _load_local_env():
     """Load root .env only for local development, resolved relative to main.py."""
@@ -37,11 +75,183 @@ app.add_middleware(
 # Gemini configure
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 gemini_client = None
+
+def _get_gemini_models() -> List[str]:
+    """Return ordered, deduplicated Gemini models from environment config with stable defaults."""
+    primary = (os.environ.get("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+    raw_fallbacks = os.environ.get("GEMINI_FALLBACK_MODELS")
+    if raw_fallbacks is None:
+        fallbacks = list(DEFAULT_GEMINI_FALLBACK_MODELS)
+    else:
+        fallbacks = [m.strip() for m in raw_fallbacks.split(",") if m.strip()]
+
+    models: List[str] = []
+    for model_name in [primary, *fallbacks]:
+        if model_name and model_name not in models:
+            models.append(model_name)
+    return models
+
+def _sanitize_error_message(message: Optional[str], max_length: int = 300) -> str:
+    """Redact secrets, keys, and headers and clamp length before logging."""
+    if not message:
+        return "No provider message."
+    sanitized = str(message)
+    for env_var in ("GEMINI_API_KEY", "OPENAI_API_KEY", "DATABASE_URL"):
+        secret_val = os.environ.get(env_var)
+        if secret_val:
+            sanitized = sanitized.replace(secret_val, "[REDACTED]")
+    for key_val in (GEMINI_API_KEY, OPENAI_API_KEY):
+        if key_val:
+            sanitized = sanitized.replace(key_val, "[REDACTED]")
+    sanitized = _SECRET_PATTERNS[0].sub("[REDACTED_KEY]", sanitized)
+    sanitized = _SECRET_PATTERNS[1].sub(r"\1[REDACTED]", sanitized)
+    sanitized = _SECRET_PATTERNS[2].sub(r"\1[REDACTED]", sanitized)
+    sanitized = _SECRET_PATTERNS[3].sub(r"\1[REDACTED]", sanitized)
+    sanitized = re.sub(r"\s+", " ", sanitized).strip()
+    if len(sanitized) > max_length:
+        sanitized = sanitized[:max_length] + "..."
+    return sanitized or "No provider message."
+
+def _build_generate_config(config_input: Any) -> Any:
+    """Convert dict config inputs into typed GenerateContentConfig when available."""
+    if config_input is None:
+        return None
+    if genai_types is not None:
+        if isinstance(config_input, genai_types.GenerateContentConfig):
+            return config_input
+        if isinstance(config_input, dict):
+            return genai_types.GenerateContentConfig(**config_input)
+    return config_input
+
+def _json_generate_config() -> Any:
+    """Return typed JSON-mode GenerateContentConfig (or dict fallback if types unavailable)."""
+    if genai_types is not None:
+        return genai_types.GenerateContentConfig(response_mime_type="application/json")
+    return {"response_mime_type": "application/json"}
+
+def _classify_gemini_error(exc: Exception) -> Dict[str, Any]:
+    """Classify Gemini errors into a category with retry and fallback policy."""
+    http_status = getattr(exc, "code", None)
+    if not isinstance(http_status, int):
+        http_status = None
+    api_status = getattr(exc, "status", None)
+    raw_message = getattr(exc, "message", None)
+    msg_lower = (str(raw_message) if raw_message else "").lower()
+
+    is_api_error = bool(genai_errors) and isinstance(exc, genai_errors.APIError)
+    is_client_error = bool(genai_errors) and isinstance(exc, genai_errors.ClientError)
+    is_server_error = bool(genai_errors) and isinstance(exc, genai_errors.ServerError)
+
+    auth_markers = (
+        "api_key_invalid",
+        "invalid_api_key",
+        "api key not valid",
+        "invalid api key",
+        "api key expired",
+        "permission denied",
+        "permission_denied",
+        "unauthenticated",
+    )
+
+    if is_client_error or is_server_error or is_api_error:
+        if (
+            http_status in (401, 403)
+            or api_status in ("UNAUTHENTICATED", "PERMISSION_DENIED")
+            or (http_status == 400 and any(marker in msg_lower for marker in auth_markers))
+        ):
+            return {
+                "category": "auth_error",
+                "http_status": http_status,
+                "api_status": api_status,
+                "message": _sanitize_error_message(raw_message),
+                "retry_same_model": False,
+                "try_next_model": False,
+            }
+
+        if (
+            http_status == 404
+            or api_status == "NOT_FOUND"
+            or (
+                "model" in msg_lower
+                and (
+                    "not found" in msg_lower
+                    or "no longer available" in msg_lower
+                    or "deprecated" in msg_lower
+                )
+            )
+        ):
+            return {
+                "category": "model_unavailable",
+                "http_status": http_status,
+                "api_status": api_status,
+                "message": _sanitize_error_message(raw_message),
+                "retry_same_model": False,
+                "try_next_model": True,
+            }
+
+        if http_status == 429 or api_status == "RESOURCE_EXHAUSTED":
+            return {
+                "category": "rate_limit",
+                "http_status": http_status,
+                "api_status": api_status,
+                "message": _sanitize_error_message(raw_message),
+                "retry_same_model": True,
+                "try_next_model": True,
+            }
+
+        if is_server_error or (http_status is not None and 500 <= http_status < 600):
+            return {
+                "category": "server_error",
+                "http_status": http_status,
+                "api_status": api_status,
+                "message": _sanitize_error_message(raw_message),
+                "retry_same_model": True,
+                "try_next_model": True,
+            }
+
+        if is_client_error or (http_status is not None and 400 <= http_status < 500):
+            return {
+                "category": "invalid_request",
+                "http_status": http_status,
+                "api_status": api_status,
+                "message": _sanitize_error_message(raw_message),
+                "retry_same_model": False,
+                "try_next_model": False,
+            }
+
+        return {
+            "category": "api_error",
+            "http_status": http_status,
+            "api_status": api_status,
+            "message": _sanitize_error_message(raw_message),
+            "retry_same_model": False,
+            "try_next_model": True,
+        }
+
+    if isinstance(exc, _NETWORK_ERROR_TYPES):
+        return {
+            "category": "network_error",
+            "http_status": None,
+            "api_status": None,
+            "message": type(exc).__name__,
+            "retry_same_model": True,
+            "try_next_model": True,
+        }
+
+    return {
+        "category": "unexpected_error",
+        "http_status": None,
+        "api_status": None,
+        "message": type(exc).__name__,
+        "retry_same_model": False,
+        "try_next_model": True,
+    }
+
 if GEMINI_API_KEY:
     try:
-        import google.genai as genai
+        from google import genai
         gemini_client = genai.Client(api_key=GEMINI_API_KEY)
-        print("Gemini client initialized.")
+        print(f"Gemini client initialized (models: {', '.join(_get_gemini_models())}).")
     except Exception as e:
         print(f"Warning: Failed to initialize Gemini client ({type(e).__name__}).")
 else:
@@ -59,30 +269,61 @@ if OPENAI_API_KEY:
         print(f"Warning: Failed to initialize OpenAI client ({type(e).__name__}).")
 
 def _call_gemini(prompt_text, **gen_kwargs):
-    config = gen_kwargs.pop("config", None) or gen_kwargs.pop("generation_config", None)
+    raw_config = gen_kwargs.pop("config", None) or gen_kwargs.pop("generation_config", None)
+    config = _build_generate_config(raw_config)
 
-    # 1. Try Gemini models first
-    fallback_models = ["gemini-2.0-flash", "gemini-1.5-flash", "gemini-2.0-flash-lite-preview-02-05", "gemini-1.5-pro"]
+    # 1. Try configured Gemini models in order
+    gemini_models = _get_gemini_models()
 
     last_exception = None
     if gemini_client:
-        for model_name in fallback_models:
-            try:
-                print(f"Attempting Gemini generation with model: {model_name}...")
-                return gemini_client.models.generate_content(
-                    model=model_name,
-                    contents=prompt_text,
-                    config=config
-                )
-            except Exception as e:
-                last_exception = e
-                print(f"Gemini model {model_name} failed ({type(e).__name__}). Trying next option...")
-                continue
+        max_attempts = GEMINI_MAX_RETRIES_PER_MODEL + 1
+        for model_name in gemini_models:
+            stop_all_models = False
+            for attempt in range(max_attempts):
+                try:
+                    print(
+                        f"Attempting Gemini generation with model: {model_name} "
+                        f"(attempt {attempt + 1}/{max_attempts})..."
+                    )
+                    return gemini_client.models.generate_content(
+                        model=model_name,
+                        contents=prompt_text,
+                        config=config
+                    )
+                except Exception as e:
+                    last_exception = e
+                    info = _classify_gemini_error(e)
+                    print(
+                        f"Gemini error | model={model_name} "
+                        f"| category={info['category']} "
+                        f"| http_status={info['http_status']} "
+                        f"| api_status={info['api_status']} "
+                        f"| attempt={attempt + 1}/{max_attempts} "
+                        f"| message={info['message']}"
+                    )
+                    if info["retry_same_model"] and attempt < GEMINI_MAX_RETRIES_PER_MODEL:
+                        delay = GEMINI_BACKOFF_BASE_SECONDS * (2 ** attempt)
+                        time.sleep(delay)
+                        continue
+                    if not info["try_next_model"]:
+                        print(
+                            f"Gemini error is non-retryable ({info['category']}). "
+                            "Stopping further Gemini model attempts."
+                        )
+                        stop_all_models = True
+                    break
+            if stop_all_models:
+                break
 
-    # 2. Fall back to OpenAI GPT if Gemini failed/unconfigured
+    # 2. Fall back to OpenAI GPT only if explicitly configured
     if openai_client:
         print("Falling back to OpenAI GPT models...")
         gpt_models = ["gpt-4o-mini", "gpt-4o"]
+        is_json_mode = (
+            (isinstance(raw_config, dict) and raw_config.get("response_mime_type") == "application/json")
+            or getattr(config, "response_mime_type", None) == "application/json"
+        )
         for gpt_model in gpt_models:
             try:
                 print(f"Attempting OpenAI generation with model: {gpt_model}...")
@@ -90,8 +331,7 @@ def _call_gemini(prompt_text, **gen_kwargs):
                     "model": gpt_model,
                     "messages": [{"role": "user", "content": prompt_text}],
                 }
-                # Check if JSON response is requested
-                if config and isinstance(config, dict) and config.get("response_mime_type") == "application/json":
+                if is_json_mode:
                     kwargs["response_format"] = {"type": "json_object"}
 
                 chat_completion = openai_client.chat.completions.create(**kwargs)
@@ -108,10 +348,10 @@ def _call_gemini(prompt_text, **gen_kwargs):
                 last_exception = e
                 continue
 
-    # If both Gemini and OpenAI failed (or weren't configured)
+    # If configured AI providers failed (or none were configured)
     if last_exception:
         raise last_exception
-    raise RuntimeError("No AI model client is configured. Set GEMINI_API_KEY or OPENAI_API_KEY.")
+    raise RuntimeError("No AI model client is configured. Set GEMINI_API_KEY.")
 
 def clean_and_parse_json(text: str) -> dict:
     if not text or not text.strip():
@@ -640,10 +880,15 @@ Return ONLY a valid JSON object matching the schema below. Do not include markdo
     # Try AI prediction; return unavailable response if all AI models are unavailable/exhausted
     ai_raw = None
     try:
-        response = _call_gemini(prompt, generation_config={"response_mime_type": "application/json"})
+        response = _call_gemini(prompt, config=_json_generate_config())
         ai_raw = response.text
     except Exception as e:
-        print(f"AI prediction failed ({type(e).__name__}). Returning unavailable response.")
+        info = _classify_gemini_error(e)
+        print(
+            f"AI prediction failed | category={info['category']} "
+            f"| http_status={info['http_status']} "
+            f"| api_status={info['api_status']}. Returning unavailable response."
+        )
 
     if ai_raw is None:
         return _unavailable_prediction()
@@ -709,13 +954,18 @@ Generate a single intelligent, warm, clinical follow-up question to help narrow 
             raise ValueError("Empty follow-up response.")
         return FollowUpResponse(question=question)
     except Exception as e:
-        print(f"Error generating follow-up question ({type(e).__name__}).")
+        info = _classify_gemini_error(e)
+        print(
+            f"Error generating follow-up question | category={info['category']} "
+            f"| http_status={info['http_status']} "
+            f"| api_status={info['api_status']}."
+        )
         return FollowUpResponse(question="Are you experiencing any other symptoms, such as fever, pain, or dizziness?")
 
 @app.post("/doctor-recommendation", response_model=RecommendationResponse)
 def doctor_recommendation(request: RecommendationRequest):
     disease = request.disease
-    print(f"\n--- SPECIALIST DOCTOR RECOMMENDATION FOR: {disease} ---")
+    print("\n--- SPECIALIST DOCTOR RECOMMENDATION REQUEST ---")
 
     # 1. Resolve matching category specialist from knowledge base
     specialist = "General Physician"
@@ -824,11 +1074,24 @@ Output Schema:
 """
 
     try:
-        response = _call_gemini(prompt, generation_config={"response_mime_type": "application/json"})
-        
+        response = _call_gemini(prompt, config=_json_generate_config())
+    except Exception as e:
+        info = _classify_gemini_error(e)
+        print(
+            f"Error calling AI for prescription parsing | category={info['category']} "
+            f"| http_status={info['http_status']} "
+            f"| api_status={info['api_status']}."
+        )
+        return ParsePrescriptionResponse(
+            success=False,
+            is_prescription=False,
+            error="AI prescription parsing failed. Please try again later."
+        )
+
+    try:
         result_json = clean_and_parse_json(response.text)
         print("OCR parse successful.")
-        
+
         return ParsePrescriptionResponse(
             success=True,
             is_prescription=result_json.get("is_prescription", False),
@@ -840,7 +1103,7 @@ Output Schema:
             precautions=result_json.get("precautions") or []
         )
     except Exception as e:
-        print(f"Error parsing prescription with AI ({type(e).__name__}).")
+        print(f"Error parsing prescription response ({type(e).__name__}).")
         return ParsePrescriptionResponse(
             success=False,
             is_prescription=False,
